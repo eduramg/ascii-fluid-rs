@@ -1,21 +1,22 @@
 use std::{thread, time::Duration};
 
 const GRAVITY: ComplexFloat = ComplexFloat::new(0.0,-1.0);
-const VISCOSITY: f32 = 3.5;
+const VISCOSITY: f32 = 3.0;
 const PRESSURE: f32 = 1.5;
+const WALL_DENSITY_PRESSURE_FACTOR: f32 = 0.1;
 const TIME_STEP: f32 = 0.1;
-const DENSITY_RADIUS: f32 = 1.0;
+const DENSITY_RADIUS: f32 = 0.9;
 const DENSITY_ANCHORED: f32 = 0.0;
 const DENSITY_THRESHOLD: f32 = 1.0;
 const COHESION:f32 = 3.0;
 const DRAWINGSTEP: u64 = 1;
-const FRICTION_FACTOR: f32 = 10.0;
+const FRICTION_FACTOR: f32 = 8.0;
 const MIN_WALL_PRESSURE: f32 = 100.0;
-const WALL_PRESSURE_CONCENTRATION_K: f32 = 5.0;
+const WALL_PRESSURE_CONCENTRATION_K: f32 = 6.0;
 const DISTANCE_LIMIT_PARTICLES: f32 = 0.00001;
 const WAITTICK: u64 = 0;
 const MIN_QUANTITY: f32 = 0.0001;
-const RANDOM_FACTOR: f32 = 1.0;
+const RANDOM_FACTOR: f32 = 0.7;
 
 #[derive(Clone, Copy)]
 struct ComplexFloat {
@@ -245,6 +246,7 @@ impl Particle {
         let mut pressure_magnitud: f32=distance_factor*particle_cohesion*PRESSURE;
 
         if one.anchored || other.anchored  {
+            pressure_magnitud *= WALL_DENSITY_PRESSURE_FACTOR;
             let wall_pressure_factor = (WALL_PRESSURE_CONCENTRATION_K * distance_factor).exp_m1() / WALL_PRESSURE_CONCENTRATION_K.exp_m1();
 
             pressure_magnitud = pressure_magnitud.min(-MIN_WALL_PRESSURE*wall_pressure_factor);
@@ -792,6 +794,33 @@ const INPUT_SCREEN_LONE_SMALL: &str=
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn density_pressure_is_reduced_only_for_walls() {
+        for (anchored, expected) in [(true, 42.75885), (false, 147.75)] {
+            let mut lower = Particle::new_static(ComplexFloat::new(0.0, 0.0), anchored);
+            let mut upper = Particle::new_static(ComplexFloat::new(0.0, 0.5), false);
+            lower.density = 100.0;
+            upper.density = 100.0;
+
+            Particle::pressure_force(&mut lower, &mut upper, false);
+
+            assert!((upper.force.ima - expected).abs() < 0.0001);
+        }
+    }
+
+    #[test]
+    fn wall_pressure_keeps_the_exponential_minimum() {
+        let mut lower = Particle::new_static(ComplexFloat::new(0.0, 0.0), true);
+        let mut upper = Particle::new_static(ComplexFloat::new(0.0, 0.5), false);
+        let expected = MIN_WALL_PRESSURE
+            * (WALL_PRESSURE_CONCENTRATION_K * 0.5).exp_m1()
+            / WALL_PRESSURE_CONCENTRATION_K.exp_m1();
+
+        Particle::pressure_force(&mut lower, &mut upper, false);
+
+        assert!((upper.force.ima - expected).abs() < 0.0001);
+    }
 
     #[test]
     fn input_rows_match_display_and_simulation_coordinates() {
