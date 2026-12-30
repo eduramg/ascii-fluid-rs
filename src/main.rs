@@ -1,17 +1,21 @@
 use std::{thread, time::Duration};
 
 const GRAVITY: ComplexFloat = ComplexFloat::new(0.0,-1.0);
-const VISCOSITY: f32 = 6.0;
-const PRESSURE: f32 = 2.0;
-const TIME_STEP: f32 = 0.005;
-const DENSITY_RADIUS: f32 = 2.0;
+const VISCOSITY: f32 = 3.5;
+const PRESSURE: f32 = 1.5;
+const TIME_STEP: f32 = 0.1;
+const DENSITY_RADIUS: f32 = 1.0;
 const DENSITY_ANCHORED: f32 = 0.0;
 const DENSITY_THRESHOLD: f32 = 1.0;
 const COHESION:f32 = 3.0;
-const DRAWINGSTEP: u64 = 10;
-const FRICTION_FACTOR: f32 = 5.0;
-const WALL_PRESSURE_FACTOR: f32 = 1.0;
-const DISTANCE_LIMIT_PARTICLES: f32 = 0.001;
+const DRAWINGSTEP: u64 = 1;
+const FRICTION_FACTOR: f32 = 10.0;
+const MIN_WALL_PRESSURE: f32 = 100.0;
+const WALL_PRESSURE_CONCENTRATION_K: f32 = 5.0;
+const DISTANCE_LIMIT_PARTICLES: f32 = 0.00001;
+const WAITTICK: u64 = 0;
+const MIN_QUANTITY: f32 = 0.0001;
+const RANDOM_FACTOR: f32 = 1.0;
 
 #[derive(Clone, Copy)]
 struct ComplexFloat {
@@ -36,12 +40,28 @@ impl ComplexFloat {
     }
 
     fn add(&mut self, other: &Self) {
-        self.rea += other.rea;
-        self.ima += other.ima;
+        if (other.rea.abs()>MIN_QUANTITY) {
+            self.rea += other.rea;
+        }
+        if (other.ima.abs()>MIN_QUANTITY) {
+            self.ima += other.ima;
+        }
     }
     fn add_scaled(&mut self, other: &Self, factor: f32) {
-        self.rea += other.rea*factor;
-        self.ima += other.ima*factor;
+        if factor.abs()<MIN_QUANTITY {
+            return;
+        }
+        let rea_scaled = other.rea * factor;
+        let ima_scaled = other.ima * factor;
+
+        if rea_scaled.abs()>MIN_QUANTITY
+        {
+            self.rea += rea_scaled
+        }
+        if ima_scaled.abs()>MIN_QUANTITY
+        {
+        self.ima += ima_scaled;
+        }
     }
 
     fn subtract(&mut self, other: &Self) {
@@ -59,12 +79,16 @@ impl ComplexFloat {
         self.ima *= factor;
     }
 
+    fn is_zero(&self) -> bool {
+        self.rea == 0.0 && self.ima == 0.0
+    }
+
     fn quadrant(&self) -> u8 {
         let x_in_quadrant: f32 =self.rea-self.rea.trunc();
         let y_in_quadrant: f32 =self.ima-self.ima.trunc();
         let x_sign = if x_in_quadrant >= 0.5 { true } else { false };
         let y_sign = if y_in_quadrant >= 0.5 { true } else { false };
-        if x_in_quadrant == 0.5 && y_in_quadrant == 0.5 {
+        if x_in_quadrant == 0.5 || y_in_quadrant == 0.5 {
             return ScreenQuadrant::CENTER;
         }
         match (x_sign, y_sign) {
@@ -113,6 +137,21 @@ impl Particle {
         return ComplexFloat::difference(&from.position, &to.position)
     }
 
+    fn is_far_away_cartesian(one: &Self, other: &Self, limit: f32) -> bool {
+        let dx = one.position.rea - other.position.rea;
+        let dy = one.position.ima - other.position.ima;
+        dx.abs() > limit || dy.abs() > limit
+    }
+
+    fn direction_vector(to: &Self, from: &Self) -> ComplexFloat {
+        let mut direction = Particle::distance_vector(&to, &from);
+        let magnitude = direction.magnitude();
+        if magnitude != 0.0 {
+            direction.scale(1.0 / magnitude);
+        }
+        direction
+    }
+
     fn velocity_difference(big: &Self, small: &Self) -> ComplexFloat {
         return ComplexFloat::difference(&big.velocity, &small.velocity)
     }
@@ -123,7 +162,7 @@ impl Particle {
 
     fn quadrant(&self) -> u8 {
         if self.anchored {
-            return ScreenQuadrant::CENTER;
+            return ScreenQuadrant::ANCHOR;
         }
         return self.position.quadrant();
     }
@@ -164,15 +203,21 @@ impl Particle {
     }
 
     fn gravity_earth(one: &mut Self) {
+        if one.anchored {
+            return;
+        }
         let gravity_force= GRAVITY;
         one.sum_force(&gravity_force);
     }
 
     fn viscocity_force(one: &mut Self, other: &mut Self, debug: bool){
-        let mut viscocity_force : ComplexFloat = Particle::velocity_difference(&one, &other);
+        if Particle::is_far_away_cartesian(one, other, DENSITY_RADIUS) {
+            return;
+        }
+        let mut viscocity_force : ComplexFloat = Particle::velocity_difference(&other, &one);
         let scale=Particle::distance_factor(one, other, DENSITY_RADIUS, debug);
 
-        viscocity_force.scale(scale);
+        viscocity_force.scale(scale*VISCOSITY);
 
         one.sum_force(&viscocity_force);
         let mut opposite_force = viscocity_force;
@@ -188,36 +233,45 @@ impl Particle {
     }
 
     fn pressure_force(one: &mut Self, other: &mut Self, debug: bool) {
-        let mut pressure_force:ComplexFloat = Particle::distance_vector(&one, &other);
-        let particle_cohesion:f32 = COHESION-one.density-other.density;
-        let distance_factor=Particle::distance_factor(one, other, DENSITY_RADIUS,debug);
-        let mut wall_pressure =0.0;
+        let distance_factor: f32=Particle::distance_factor(one, other, DENSITY_RADIUS,debug);
         if distance_factor == 0.0 {
             return;
         }
-        if one.anchored || other.anchored {
-            let distance =pressure_force.magnitude();
-            let velocity = one.velocity.magnitude()+other.velocity.magnitude();
-            if distance <DISTANCE_LIMIT_PARTICLES{
-                wall_pressure=velocity;
-            }
-            else {
-                wall_pressure = WALL_PRESSURE_FACTOR*velocity/distance;
-            }
-        } else {
-            wall_pressure = 1.0;
+        let mut pressure_direction:ComplexFloat = Particle::direction_vector(&one, &other);
+        if pressure_direction.is_zero() {
+            return;
         }
-        if debug {
-            println!("Pressure factors:{},{},{},{}={}", distance_factor, particle_cohesion, PRESSURE,wall_pressure, distance_factor*particle_cohesion*PRESSURE*wall_pressure);
-        }
-        pressure_force.scale(distance_factor*particle_cohesion*PRESSURE*wall_pressure);
+        let particle_cohesion:f32 = COHESION-one.density-other.density;
+        let mut pressure_magnitud: f32=distance_factor*particle_cohesion*PRESSURE;
 
-        one.sum_force(&pressure_force);
-        let mut opposite_force = pressure_force;
+        if one.anchored || other.anchored  {
+            let wall_pressure_factor = (WALL_PRESSURE_CONCENTRATION_K * distance_factor).exp_m1() / WALL_PRESSURE_CONCENTRATION_K.exp_m1();
+
+            pressure_magnitud = pressure_magnitud.min(-MIN_WALL_PRESSURE*wall_pressure_factor);
+        }
+        pressure_direction.scale(pressure_magnitud);
+        if debug {
+            println!("  Pressure factors:{},{},{}={}", distance_factor, particle_cohesion, PRESSURE,pressure_magnitud);
+            println!("  Pressure final: {},{}", pressure_direction.rea, pressure_direction.ima);
+        }
+
+
+        one.sum_force(&pressure_direction);
+        let mut opposite_force = pressure_direction;
         opposite_force.inverse();
         other.sum_force(&opposite_force);
     }
 
+    fn random_force(one: &mut Self) {
+        if one.anchored {
+            return;
+        }
+        let mut random_force = ComplexFloat::new(
+            (rand::random::<f32>() - 0.5) * RANDOM_FACTOR,
+            (rand::random::<f32>() - 0.5) * RANDOM_FACTOR,
+        );
+        one.sum_force(&random_force);
+    }
     fn calculate_velocity(&mut self) {
         if !self.anchored {
             self.velocity.add_scaled(&self.force, TIME_STEP);
@@ -353,11 +407,17 @@ impl ScreenQuadrant {    const UPPERLEFT: u8 = 0b00001;
     '@', // 0b1111: las cuatro llenas
      ];
     const ANCHOR_MAPPING: char = '#';
+    const CORNERS: [(u8, f32, f32); 4] = [
+    (Self::UPPERLEFT,  0.25, 0.75),
+    (Self::UPPERRIGHT, 0.75, 0.75),
+    (Self::LOWERLEFT,  0.25, 0.25),
+    (Self::LOWERRIGHT, 0.75, 0.25),
+    ];
 
     fn new(particles: Vec<Particle>) -> Self {
         let mut new_quadrant:u8 = 0;
         for particle in &particles {
-            new_quadrant |= particle.position.quadrant();
+            new_quadrant |= particle.quadrant();
         }
         Self {
             quadrants: new_quadrant
@@ -425,15 +485,9 @@ impl ScreenQuadrant {    const UPPERLEFT: u8 = 0b00001;
             return particles;
         }
 
-        for i in 0..4 {
-            if self.quadrants & (1 << i) != 0 {
-                let position = match i {
-                    0 => ComplexFloat::new((x as f32)+0.25, (y as f32)+0.25),
-                    1 => ComplexFloat::new((x as f32)+0.25, (y as f32)+0.75),
-                    2 => ComplexFloat::new((x as f32)+0.75, (y as f32)+0.25),
-                    3 => ComplexFloat::new((x as f32)+0.75, (y as f32)+0.75),
-                    _ => ComplexFloat::zero(),
-                };
+        for &(flag, dx, dy) in &Self::CORNERS {
+            if self.quadrants & flag != 0 {
+                let position = ComplexFloat::new(x as f32 + dx, y as f32 + dy);
                 particles.push(Particle::new_static(position, false));
             }
         }
@@ -501,16 +555,13 @@ impl ParticleList {
         let len = self.particles.len();
         for i in 0..len {
             let mut density = 0.0;
-            if self.particles[i].anchored {
-                density = DENSITY_ANCHORED;
-            }
-            else {
-                density = 0.0;
-            }
-            if !self.particles[i].anchored && debug {
+            if debug && !self.particles[i].anchored {
                 println!("Initial density for particle {}: {}", i, density);
             }
             for j in 0..len {
+                if (Particle::is_far_away_cartesian(&self.particles[i], &self.particles[j], DENSITY_RADIUS)) {
+                    continue;
+                }
                 let distance = Particle::distance(&self.particles[i], &self.particles[j]);
                 if distance < DENSITY_RADIUS {
                     density += DENSITY_THRESHOLD - distance / DENSITY_RADIUS;
@@ -535,6 +586,7 @@ impl ParticleList {
             particle.force = ComplexFloat::zero();
             Particle::gravity_earth(particle);
             Particle::friction_force(particle);
+            Particle::random_force(particle);
         }
 
         let len = self.particles.len();
@@ -544,12 +596,15 @@ impl ParticleList {
                 if left[i].anchored && right[0].anchored {
                     continue;
                 }
+                if Particle::is_far_away_cartesian(&left[i], &right[0], DENSITY_RADIUS*1.5) {
+                    continue;
+                }
                 //let debug= !left[i].anchored || !right[0].anchored;
                 let debug=false;
                 if debug {
                     print!("P{},{}:", i, j);
                 }
-                //Particle::viscocity_force(&mut left[i], &mut right[0], debug);
+                Particle::viscocity_force(&mut left[i], &mut right[0], debug);
                 Particle::pressure_force(&mut left[i], &mut right[0], debug);
                 // Particle::gravity_force_between_particles(&mut left[i], &mut right[0], 0.1);
                 if debug {
@@ -649,10 +704,10 @@ fn main() {
 "################################################################################
 #                                                                              #
 #     HOLA MUNDO COMO ESTAN                          a             B           #
-#                                                                              #
-#                                                                              #
-#            ######                                                            #
-#                                                                              #
+#                               @                                              #
+#                              @@@@                                            #
+#            ######            @@@@                                            #
+#                               @@                                             #
 #                                                                              #
 #                  CAER CAER CAER            DSFSDFDSF                         #
 #                  MUY  MY   MUY        DSFSDFSDF                              #
@@ -672,7 +727,7 @@ fn main() {
 #         *         *                                                          #
 ################################################################################";
 
-const INPUT_SCREEN_LONE: &str=
+const INPUT_SCREEN_LONES: &str=
 "
 
 #                                                    a             B
@@ -693,14 +748,21 @@ const INPUT_SCREEN_LONE: &str=
 #                                                                              #
 #                                                                              #
 #                                                                              #
+#                                                     C                        #
 #                                                                              #
-#                                                                              #
-#                                                                              #
-#                                                                              #
+#      d                   e                                                   #
+#               g                                                              #
 ################################################################################";
 
+const INPUT_SCREEN_LONE_SMALL: &str=
+"
+
+ g
+###";
+
+
     let mut tick:u64=0;
-    let mut screen_buffer: ScreenBuffer = ScreenBuffer::new_from_input(INPUT_SCREEN_LONE);
+    let mut screen_buffer: ScreenBuffer = ScreenBuffer::new_from_input(INPUT_SCREEN);
     let mut particles: ParticleList = ParticleList::new_from_screen(&screen_buffer);
 
 
@@ -717,8 +779,12 @@ const INPUT_SCREEN_LONE: &str=
         particles.step_all(false);
         if particles.outside_border(&screen_buffer) {
             println!("A particle is outside the border!");
-            break;
+            break; // Exit the loop if a particle is outside the border
         }
+        if (WAITTICK > 0) {
+            thread::sleep(Duration::from_millis(WAITTICK));
+        }
+
     }
 
 }
@@ -769,5 +835,29 @@ mod tests {
             .find(|particle| particle.original_character == Some('a'))
             .unwrap();
         assert_eq!((particle.position.rea, particle.position.ima), (2.5, 2.5));
+    }
+
+    #[test]
+    fn letters_mapping() {
+        let (x, y) = (3, 5);
+        for ch in ScreenQuadrant::MAPPING.into_iter().chain(['#', 'a']) {
+            let input = ScreenQuadrant::new_from_char(ch);
+            let particles = input.to_particles(x, y);
+            let mut quadrants = 0;
+
+            for particle in &particles {
+                assert_eq!(particle.position_in_grid(), (x, y), "symbol {ch:?}");
+                quadrants |= particle.quadrant();
+            }
+
+            let rebuilt = ScreenQuadrant { quadrants };
+            let expected = if ch == 'a' { '*' } else { ch };
+            assert_eq!(rebuilt.character(), expected, "symbol {ch:?}");
+            assert_eq!(ScreenQuadrant::new(particles).character(), expected);
+
+            if ch == 'a' {
+                assert_eq!(quadrants, ScreenQuadrant::CENTER);
+            }
+        }
     }
 }
