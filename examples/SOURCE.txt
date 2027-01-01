@@ -1,0 +1,11 @@
+Example screens copied from:
+https://github.com/davidedc/Ascii-fluid-simulation-deobfuscated/tree/master/examples
+
+The upstream README credits most examples to Yusuke Endoh.
+Files are preserved unchanged. This Rust simulation may behave differently.
+
+Run an example:
+  cargo run --release -- examples/just-one-particle.txt
+
+Without a file argument, the simulation uses its existing built-in INPUT_SCREEN.
+Unreadable, invalid UTF-8, or empty files produce an error instead of falling back.

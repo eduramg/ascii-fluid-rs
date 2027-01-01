@@ -3,20 +3,22 @@ use std::{thread, time::Duration};
 const GRAVITY: ComplexFloat = ComplexFloat::new(0.0,-1.0);
 const VISCOSITY: f32 = 3.0;
 const PRESSURE: f32 = 1.5;
-const WALL_DENSITY_PRESSURE_FACTOR: f32 = 0.1;
-const TIME_STEP: f32 = 0.1;
+const TIME_STEP: f32 = 0.01;
 const DENSITY_RADIUS: f32 = 0.9;
-const DENSITY_ANCHORED: f32 = 0.0;
 const DENSITY_THRESHOLD: f32 = 1.0;
 const COHESION:f32 = 4.2;
 const DRAWINGSTEP: u64 = 1;
-const FRICTION_FACTOR: f32 = 8.0;
-const MIN_WALL_PRESSURE: f32 = 100.0;
-const WALL_PRESSURE_CONCENTRATION_K: f32 = 6.0;
-const DISTANCE_LIMIT_PARTICLES: f32 = 0.00001;
-const WAITTICK: u64 = 0;
+const FRICTION_FACTOR: f32 = 5.0;
+const WAITTICK: u64 = 10;
 const MIN_QUANTITY: f32 = 0.0001;
-const RANDOM_FACTOR: f32 = 0.7;
+const RANDOM_FACTOR: f32 = 0.3;
+
+#[derive(Clone, Copy)]
+struct BorderHit {
+    vector: ComplexFloat, // AX (desplazamiento desde A hasta el borde)
+    point: ComplexFloat,  // X (posición exacta sobre el borde)
+    normal: ComplexFloat, // vector normal unitario hacia afuera
+}
 
 #[derive(Clone, Copy)]
 struct ComplexFloat {
@@ -28,6 +30,21 @@ impl ComplexFloat {
     const fn new(rea: f32, ima: f32) -> Self { Self {rea, ima} }
 
     const fn zero() -> Self { Self { rea: 0.0, ima: 0.0 } }
+
+    /// Returns a scaled copy without mutating `self`.
+    fn scaled(&self, factor: f32) -> Self {
+        Self::new(self.rea * factor, self.ima * factor)
+    }
+
+    /// Returns a unit-length copy, or `None` if `self` is zero.
+    fn normalized(&self) -> Option<Self> {
+        let mag = self.magnitude();
+        if mag == 0.0 {
+            None
+        } else {
+            Some(self.scaled(1.0 / mag))
+        }
+    }
 
     fn difference(minuend: &Self, subtrahend: &Self) -> Self {
         Self {
@@ -106,6 +123,70 @@ impl ComplexFloat {
         (self.rea as usize, self.ima as usize)
     }
 
+    fn axis_slab(pos: f32, dir: f32, half: f32) -> (f32, f32) {
+        if dir == 0.0 {
+            return (f32::INFINITY, f32::NEG_INFINITY);
+        }
+        let t1 = (half - pos) / dir;
+        let t2 = (-half - pos) / dir;
+        if dir > 0.0 { (t1, t2) } else { (t2, t1) }
+    }
+
+    fn opposite_border_hit_along(center: &Self,point: &Self,side: f32,direction: &Self) -> Option<BorderHit> {
+        let dir = direction.normalized()?;
+        let d = Self::difference(point, center);
+        let h = side * 0.5;
+
+        let (_, tx_neg) = Self::axis_slab(d.rea, dir.rea, h);
+        let (_, ty_neg) = Self::axis_slab(d.ima, dir.ima, h);
+
+        // El choque en sentido contrario es el t negativo más cercano a 0 (el máximo).
+        let (t_star, normal) = if tx_neg >= ty_neg {
+            (tx_neg, Self::new(-dir.rea.signum(), 0.0))
+        } else {
+            (ty_neg, Self::new(0.0, -dir.ima.signum()))
+        };
+
+        let vector = dir.scaled(t_star);
+        let hit_point = Self::new(point.rea + vector.rea, point.ima + vector.ima);
+
+        Some(BorderHit {
+            vector,
+            point: hit_point,
+            normal,
+        })
+    }
+
+    fn radial_border_hit(
+        center: &Self,
+        point: &Self,
+        side: f32,
+    ) -> Option<BorderHit> {
+        let inward_dir = Self::difference(center, point);
+        Self::opposite_border_hit_along(center, point, side, &inward_dir)
+    }
+
+    fn dot(a: &Self, b: &Self) -> f32 {
+        a.rea * b.rea + a.ima * b.ima
+    }
+
+    fn direction_normalized(to: &Self, from: &Self) -> Option<Self> {
+        let mut direction = Self::difference(&to, &from);
+        direction.normalized()
+    }
+
+    fn is_far_away(one: &Self, other: &Self, limit: f32) -> bool {
+        let dx = one.rea - other.rea;
+        let dy = one.ima - other.ima;
+        dx.abs() > limit || dy.abs() > limit
+    }
+
+    fn reflect(&mut self, normal: &Self,resubstitution: f32) {
+        let k = (1.0+resubstitution) * Self::dot(&self, &normal);
+        self.rea -= k * normal.rea;
+        self.ima -= k * normal.ima;
+    }
+
 }
 
 #[derive(Clone, Copy)]
@@ -139,9 +220,7 @@ impl Particle {
     }
 
     fn is_far_away_cartesian(one: &Self, other: &Self, limit: f32) -> bool {
-        let dx = one.position.rea - other.position.rea;
-        let dy = one.position.ima - other.position.ima;
-        dx.abs() > limit || dy.abs() > limit
+        ComplexFloat::is_far_away(&one.position, &other.position, limit)
     }
 
     fn direction_vector(to: &Self, from: &Self) -> ComplexFloat {
@@ -162,9 +241,6 @@ impl Particle {
     }
 
     fn quadrant(&self) -> u8 {
-        if self.anchored {
-            return ScreenQuadrant::ANCHOR;
-        }
         return self.position.quadrant();
     }
 
@@ -245,19 +321,6 @@ impl Particle {
         let particle_cohesion:f32 = COHESION-one.density-other.density;
         let mut pressure_magnitud: f32=distance_factor*particle_cohesion*PRESSURE;
 
-        if one.anchored || other.anchored  {
-            pressure_magnitud *= WALL_DENSITY_PRESSURE_FACTOR;
-            let wall_pressure_factor = (WALL_PRESSURE_CONCENTRATION_K * distance_factor).exp_m1() / WALL_PRESSURE_CONCENTRATION_K.exp_m1();
-
-            pressure_magnitud = pressure_magnitud.min(-MIN_WALL_PRESSURE*wall_pressure_factor);
-        }
-        pressure_direction.scale(pressure_magnitud);
-        if debug {
-            println!("  Pressure factors:{},{},{}={}", distance_factor, particle_cohesion, PRESSURE,pressure_magnitud);
-            println!("  Pressure final: {},{}", pressure_direction.rea, pressure_direction.ima);
-        }
-
-
         one.sum_force(&pressure_direction);
         let mut opposite_force = pressure_direction;
         opposite_force.inverse();
@@ -274,12 +337,22 @@ impl Particle {
         );
         one.sum_force(&random_force);
     }
-    fn calculate_velocity(&mut self) {
+    fn calculate_velocity(&mut self, debug: bool) {
+        const MAX_SPEED: f32 = (Wall::WALL_THICKNESS * 0.4) / TIME_STEP;
+
         if !self.anchored {
             self.velocity.add_scaled(&self.force, TIME_STEP);
+            let speed = self.velocity.magnitude();
+            if speed > MAX_SPEED {
+                self.velocity.scale(MAX_SPEED / speed);
+            }
+            if debug {
+                println!("Updated velocity: {},{}", self.velocity.rea, self.velocity.ima);
+            }
         }
     }
-    fn calculate_move(&mut self) {
+
+    fn calculate_move(&mut self, debug: bool) {
         if !self.anchored {
             let old_position = self.position;
             self.position.add_scaled(&self.velocity, TIME_STEP);
@@ -290,13 +363,106 @@ impl Particle {
             }
         }
     }
-    fn step(&mut self) {
-        self.calculate_velocity();
-        self.calculate_move();
+    fn step(&mut self,debug: bool) {
+        self.calculate_velocity(debug);
+        self.calculate_move(debug);
         self.density=0.0;
+    }
+
+    fn freeze(&mut self) {
+        self.velocity = ComplexFloat::new(0.0, 0.0);
+        self.force = ComplexFloat::new(0.0, 0.0);
+        self.anchored = true;
+    }
+
+    fn move_to_position(&mut self, position: ComplexFloat) {
+        self.position = position;
+    }
+
+    fn displace(&mut self, displacement: ComplexFloat) {
+        self.position.add_scaled(&displacement, 1.0);
     }
 }
 
+struct Wall {
+    position: ComplexFloat
+}
+
+impl Wall {
+    const WALL_CHARACTER: char = '#';
+    const WALL_THICKNESS: f32 = 1.0+MIN_QUANTITY;
+    const WALL_RESTITUTION: f32 = 0.5;
+
+    fn new(position: ComplexFloat) -> Self {
+        Self { position }
+    }
+
+    fn new_from_screen(x_char: usize, y_char: usize) -> Self {
+        let x = (x_char as f32)+0.5;
+        let y = (y_char as f32)+0.5;
+        let position = ComplexFloat::new(x, y);
+        Self::new(position)
+    }
+
+    fn is_wall_character(c: char) -> bool {
+        c == Self::WALL_CHARACTER
+    }
+
+    fn wall_force(&self, particle: &mut Particle,debug: bool) ->bool {
+
+        if ComplexFloat::is_far_away(&self.position, &particle.position, Self::WALL_THICKNESS/2.0) {
+            return false;
+        }
+        let mut debugOrError=debug || !ComplexFloat::is_far_away(&self.position, &particle.position, Self::WALL_THICKNESS/4.0);
+        if debugOrError {
+            println!("Particle near wall at position {},{}", particle.position.rea, particle.position.ima);
+            println!("Wall position = {},{}", self.position.rea, self.position.ima);
+            println!("Particle values= position=({},{}), velocity=({},{}), force=({},{})",
+                particle.position.rea, particle.position.ima,
+                particle.velocity.rea, particle.velocity.ima,
+                particle.force.rea, particle.force.ima);
+        }
+
+        // Calculate the point to put the particle outside
+        let Some(point_of_entry) = ComplexFloat::radial_border_hit(&self.position, &particle.position, Self::WALL_THICKNESS) else {
+        //if no point of entry, just freeze the particle forever
+            particle.freeze();
+            return true;
+        };
+        if debugOrError {
+            println!("Point of entry = {},{}. Normal = {},{}, Vector = {},{}", point_of_entry.point.rea, point_of_entry.point.ima, point_of_entry.normal.rea, point_of_entry.normal.ima, point_of_entry.vector.rea, point_of_entry.vector.ima);
+        }
+        //put the particle in the point of entry
+        particle.move_to_position(point_of_entry.point);
+        //now move the particle slightly outside the wall along the normal
+        particle.displace(point_of_entry.normal.scaled(MIN_QUANTITY*2.0));
+
+        //Now bounce the particle with elastic collision
+        if ComplexFloat::dot(&particle.velocity, &point_of_entry.normal) < 0.0 {
+            particle.velocity.reflect(&point_of_entry.normal, Self::WALL_RESTITUTION);
+        }
+
+        //Apply normal force to particle
+        let proj = ComplexFloat::dot(&particle.force, &point_of_entry.normal);
+        if proj < 0.0 {
+            let normal_force = point_of_entry.normal.scaled(-proj);
+            if debugOrError {
+            println!("Normal force = {},{}", normal_force.rea, normal_force.ima);
+            }
+            particle.sum_force(&normal_force);
+        }
+
+        if debugOrError {
+            println!("Particle parameters at end of wall interaction = Force: {},{}. Velocity: {},{}. Position: {},{}", particle.force.rea, particle.force.ima, particle.velocity.rea, particle.velocity.ima, particle.position.rea, particle.position.ima);
+        }
+
+        true
+    }
+
+    fn position_in_grid(&self) -> (usize, usize) {
+        (self.position.rea as usize, self.position.ima as usize)
+    }
+}
 struct ScreenBuffer {
     buffer: Vec<Vec<char>>,
     width: usize,
@@ -381,7 +547,6 @@ impl ScreenQuadrant {    const UPPERLEFT: u8 = 0b00001;
     const LOWERLEFT: u8 = 0b00100;
     const LOWERRIGHT: u8 = 0b01000;
     const CENTER: u8 = 0b10000;
-    const ANCHOR: u8 = 0b100000;
     const MASK: u8 = 0b1111;
     const MAPPING: [char;16] = [
     // 0b00__ (abajo vacío)
@@ -408,7 +573,6 @@ impl ScreenQuadrant {    const UPPERLEFT: u8 = 0b00001;
     'J', // 0b1110: falta arriba-izq
     '@', // 0b1111: las cuatro llenas
      ];
-    const ANCHOR_MAPPING: char = '#';
     const CORNERS: [(u8, f32, f32); 4] = [
     (Self::UPPERLEFT,  0.25, 0.75),
     (Self::UPPERRIGHT, 0.75, 0.75),
@@ -429,28 +593,23 @@ impl ScreenQuadrant {    const UPPERLEFT: u8 = 0b00001;
     fn new_from_char(c: char) -> Self {
         let mut quadrants = 0;
         let mut found = false;
-        if c == Self::ANCHOR_MAPPING {
-            quadrants |= Self::ANCHOR;
-        } else {
-            for (i, &ch) in Self::MAPPING.iter().enumerate() {
-                if ch == c {
-                    quadrants |= i as u8;
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                quadrants |= Self::CENTER;
+
+        for (i, &ch) in Self::MAPPING.iter().enumerate() {
+            if ch == c {
+                quadrants |= i as u8;
+                found = true;
+                break;
             }
         }
+        if !found {
+            quadrants |= Self::CENTER;
+        }
+
 
         Self { quadrants }
     }
 
     fn character(&self) -> char {
-        if self.quadrants & Self::ANCHOR != 0 {
-            return '#';
-        }
         if (self.quadrants & Self::CENTER !=0)&&(self.quadrants & 0b1111==0) {
             return '*';
         }
@@ -460,25 +619,6 @@ impl ScreenQuadrant {    const UPPERLEFT: u8 = 0b00001;
 
     fn to_particles(&self, x: usize, y: usize) -> Vec<Particle> {
         let mut particles = vec![];
-        if self.quadrants & Self::ANCHOR != 0 {
-            particles.push(Particle::new_static(
-                ComplexFloat::new(((x as f32)+0.25), ((y as f32)+0.25)),
-                true
-            ));
-            particles.push(Particle::new_static(
-                ComplexFloat::new(((x as f32)+0.25), ((y as f32)+0.75)),
-                true
-            ));
-            particles.push(Particle::new_static(
-                ComplexFloat::new(((x as f32)+0.75), ((y as f32)+0.25)),
-                true
-            ));
-            particles.push(Particle::new_static(
-                ComplexFloat::new(((x as f32)+0.75), ((y as f32)+0.75)),
-                true
-            ));
-            return particles;
-        }
 
         if self.quadrants & Self::CENTER != 0 {
             particles.push(Particle::new_static(
@@ -499,18 +639,27 @@ impl ScreenQuadrant {    const UPPERLEFT: u8 = 0b00001;
 }
 
 struct ParticleList{
-    particles: Vec<Particle>
+    particles: Vec<Particle>,
+    walls: Vec<Wall>
+
 }
 impl ParticleList {
     fn new() -> Self {
         Self {
-            particles: vec![]
+            particles: vec![],
+            walls: vec![]
         }
     }
     fn new_from_screen(screen: &ScreenBuffer) -> Self {
         let mut particles = vec![];
+        let mut walls = vec![];
         for (y, row) in screen.buffer.iter().enumerate() {
             for (x, &cell) in row.iter().enumerate() {
+                if Wall::is_wall_character(cell) {
+                    let this_wall:Wall = Wall::new_from_screen(x, y);
+                    walls.push(this_wall);
+                    continue;
+                }
                 let this_quadrant = ScreenQuadrant::new_from_char(cell);
                 let mut cell_particles = this_quadrant.to_particles(x, y);
 
@@ -521,7 +670,7 @@ impl ParticleList {
                 particles.extend(cell_particles);
             }
         }
-        Self { particles }
+        Self { particles, walls }
     }
 
     fn add(&mut self, particle: Particle) {
@@ -580,7 +729,7 @@ impl ParticleList {
         }
     }
 
-    fn force_all(&mut self) {
+    fn force_all(&mut self, print: bool) {
         for particle in &mut self.particles {
             if particle.anchored {
                 continue;
@@ -622,17 +771,26 @@ impl ParticleList {
             }
         }
 
+        //particles with walls
+        for particle in &mut self.particles {
+            for wall in &self.walls {
+                if wall.wall_force(particle, print) {
+                    //only 1 wall will interact
+                    break;
+                }
+            }
+        }
 
     }
 
     fn step_all(&mut self, print: bool) {
         self.density_all(false);
-        self.force_all();
+        self.force_all(print);
         if print {
             self.print_all();
         }
         for particle in &mut self.particles {
-            particle.step();
+            particle.step(print);
         }
     }
 
@@ -651,9 +809,6 @@ impl ParticleList {
 
             if x < screen.width && y < screen.height {
                 cells[y][x] |= particle.position.quadrant();
-                if particle.anchored {
-                   cells[y][x] |= ScreenQuadrant::ANCHOR;
-                }
                 original_characters[y][x] = particle.original_character;
             }
         }
@@ -668,6 +823,12 @@ impl ParticleList {
                 let cell = ScreenQuadrant { quadrants };
                 screen.draw(x, y, cell.character());
             }
+        }
+
+        //draw walls
+        for wall in &self.walls {
+            let (x, y) = wall.position_in_grid();
+            screen.draw(x, y, Wall::WALL_CHARACTER);
         }
 
         screen.render();
@@ -701,7 +862,20 @@ impl ParticleList {
         false
     }
 }
-fn main() {
+fn load_screen_input(default: &str, path: Option<&std::path::Path>) -> std::io::Result<String> {
+    let input = match path {
+        Some(path) => std::fs::read_to_string(path).map_err(|error| {
+            std::io::Error::new(error.kind(), format!("Cannot read {}: {error}", path.display()))
+        })?,
+        None => default.to_owned(),
+    };
+    if !input.lines().any(|line| !line.is_empty()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Screen input is empty"));
+    }
+    Ok(input)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     const INPUT_SCREEN: &str=
 "################################################################################
 #                                                                              #
@@ -758,24 +932,56 @@ const INPUT_SCREEN_LONES: &str=
 
 const INPUT_SCREEN_LONE_SMALL: &str=
 "
-
  g
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 ###";
 
 
+    let mut args = std::env::args_os().skip(1);
+    let path = args.next();
+    if args.next().is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Usage: ascii_fluid [screen-file]",
+        ).into());
+    }
+    let input = load_screen_input(INPUT_SCREEN, path.as_deref().map(std::path::Path::new))?;
     let mut tick:u64=0;
-    let mut screen_buffer: ScreenBuffer = ScreenBuffer::new_from_input(INPUT_SCREEN);
+    let mut screen_buffer: ScreenBuffer = ScreenBuffer::new_from_input(&input);
     let mut particles: ParticleList = ParticleList::new_from_screen(&screen_buffer);
 
-
+    particles.add_new(ComplexFloat { rea: 1.5, ima: 2.0 },false);
 
     screen_buffer.render();
     thread::sleep(Duration::from_millis(2000));
 
     loop {
         tick += 1;
-        let printTick: bool = tick % DRAWINGSTEP == 0;
-        if (printTick) {
+        let print_tick: bool = tick % DRAWINGSTEP == 0;
+        if (print_tick) {
             particles.draw(&mut screen_buffer);
         }
         particles.step_all(false);
@@ -786,14 +992,34 @@ const INPUT_SCREEN_LONE_SMALL: &str=
         if (WAITTICK > 0) {
             thread::sleep(Duration::from_millis(WAITTICK));
         }
-
     }
-
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_input_defaults_or_loads_an_example_file() {
+        assert_eq!(load_screen_input(" a ", None).unwrap(), " a ");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples/just-one-particle.txt");
+        let input = load_screen_input("default", Some(&path)).unwrap();
+        assert_eq!(input, std::fs::read_to_string(path).unwrap());
+        let screen = ScreenBuffer::new_from_input(&input);
+        assert!(screen.width > 0 && screen.height > 0);
+    }
+
+    #[test]
+    fn screen_input_reports_missing_files_and_empty_input() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples/nonexistent-screen.txt");
+        assert_eq!(load_screen_input("default", Some(&path)).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound);
+        assert_eq!(load_screen_input("", None).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput);
+    }
 
     #[test]
     fn density_pressure_is_reduced_only_for_walls() {
