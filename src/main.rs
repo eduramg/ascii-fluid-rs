@@ -2,16 +2,16 @@ use std::{thread, time::Duration};
 
 const GRAVITY: ComplexFloat = ComplexFloat::new(0.0,-1.0);
 const VISCOSITY: f32 = 3.0;
-const PRESSURE: f32 = 1.5;
+const PRESSURE: f32 = 3.0;
 const TIME_STEP: f32 = 0.01;
-const DENSITY_RADIUS: f32 = 0.9;
+const DENSITY_RADIUS: f32 = 0.5;
 const DENSITY_THRESHOLD: f32 = 1.0;
-const COHESION:f32 = 4.2;
+const COHESION:f32 = 3.0;
 const DRAWINGSTEP: u64 = 1;
 const FRICTION_FACTOR: f32 = 5.0;
-const WAITTICK: u64 = 10;
+const WAITTICK: u64 = 1;
 const MIN_QUANTITY: f32 = 0.0001;
-const RANDOM_FACTOR: f32 = 0.3;
+const RANDOM_FACTOR: f32 = 0.5;
 
 #[derive(Clone, Copy)]
 struct BorderHit {
@@ -356,11 +356,6 @@ impl Particle {
         if !self.anchored {
             let old_position = self.position;
             self.position.add_scaled(&self.velocity, TIME_STEP);
-            if self.position.rea<0.0 || self.position.ima<0.0 {
-                println!("Particle out bounds: old = {},{}, new_position = {},{}", old_position.rea, old_position.ima, self.position.rea, self.position.ima);
-                println!("vel: {},{}. force: {},{}", self.velocity.rea, self.velocity.ima, self.force.rea, self.force.ima);
-
-            }
         }
     }
     fn step(&mut self,debug: bool) {
@@ -381,6 +376,8 @@ impl Particle {
 
     fn displace(&mut self, displacement: ComplexFloat) {
         self.position.add_scaled(&displacement, 1.0);
+
+
     }
 }
 
@@ -424,7 +421,7 @@ impl Wall {
         }
 
         // Calculate the point to put the particle outside
-        let Some(point_of_entry) = ComplexFloat::radial_border_hit(&self.position, &particle.position, Self::WALL_THICKNESS) else {
+        let Some(point_of_entry) = ComplexFloat::opposite_border_hit_along(&self.position, &particle.position, Self::WALL_THICKNESS,&particle.velocity) else {
         //if no point of entry, just freeze the particle forever
             particle.freeze();
             return true;
@@ -848,14 +845,15 @@ impl ParticleList {
         }
     }
 
-    fn outside_border(&self,screen: &ScreenBuffer) -> bool {
-        for particle in &self.particles {
-            let x = particle.position.rea;
-            let y = particle.position.ima;
-            if x < 0.0 || y < 0.0
-                || x >= screen.width as f32
-                || y >= screen.height as f32 {
-                    println!("Particle outside border at position: ({}, {})", x, y);
+    fn any_outside_border(&mut self,screen: &ScreenBuffer,debug: bool) -> bool {
+        for particle in &mut self.particles {
+            if particle.anchored && (particle.position.rea < 0.0 || particle.position.ima < 0.0
+                || particle.position.rea >= screen.width as f32
+                || particle.position.ima >= screen.height as f32) {
+                    if debug {
+                        println!("Particle out bounds: position: {}, {}. Velocity: {}, {}. Force: {}, {}", particle.position.rea, particle.position.ima, particle.velocity.rea, particle.velocity.ima, particle.force.rea, particle.force.ima);
+                    }
+                    particle.freeze();
                     return true;
             }
         }
@@ -980,14 +978,16 @@ const INPUT_SCREEN_LONE_SMALL: &str=
 
     loop {
         tick += 1;
+        let mut number_particles_outside_border=0;
         let print_tick: bool = tick % DRAWINGSTEP == 0;
         if (print_tick) {
             particles.draw(&mut screen_buffer);
         }
         particles.step_all(false);
-        if particles.outside_border(&screen_buffer) {
-            println!("A particle is outside the border!");
-            break; // Exit the loop if a particle is outside the border
+        if particles.any_outside_border(&screen_buffer, true) {
+            number_particles_outside_border += 1;
+            println!("A particle is outside the border!, now there are {} particles outside", number_particles_outside_border);
+            // break; // Exit the loop if a particle is outside the border
         }
         if (WAITTICK > 0) {
             thread::sleep(Duration::from_millis(WAITTICK));
